@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Breath Mandala</title>
+<style>
+  :root { --bg:#0b0d12; --fg:#ece9e4; --mut:#8b8f98; --p1:#ff9a6b; --p2:#6bc8ff; --acc:#f2d27a; }
+  * { box-sizing:border-box; margin:0; }
+  html, body { height:100%; overflow:hidden; background:var(--bg); color:var(--fg); font:14px system-ui, sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+
+  #bar { position:fixed; inset:0 0 auto 0; z-index:5; display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center;
+         padding:10px 14px; background:rgba(11,13,18,.85); backdrop-filter:blur(8px); border-bottom:1px solid #20242d; }
+  #bar.hidden { display:none; }
+  button { background:#232833; color:var(--fg); border:1px solid #2f3542; border-radius:8px; padding:6px 12px; font:inherit; cursor:pointer; }
+  button:hover { border-color:#4a5263; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  button.p1 { border-color:var(--p1); color:var(--p1); }
+  button.p2 { border-color:var(--p2); color:var(--p2); }
+  button.go { background:var(--acc); color:#16130a; border-color:var(--acc); font-weight:600; }
+  .who { display:flex; flex-direction:column; gap:2px; min-width:150px; }
+  .who small { color:var(--mut); font-size:11px; max-width:220px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  label { color:var(--mut); display:flex; align-items:center; gap:6px; font-size:12px; }
+  input[type=range] { width:80px; accent-color:var(--acc); }
+  .sep { width:1px; height:26px; background:#2a2f3a; }
+  #hint { position:fixed; left:14px; bottom:10px; z-index:5; color:var(--mut); font-size:12px;
+          background:rgba(11,13,18,.7); padding:4px 8px; border-radius:6px; }
+  #hint.hidden { display:none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="bar">
+  <div class="who"><span><button id="connect1" class="p1">Connect breather 1</button> <button id="flip1" title="Swap inhale and exhale for breather 1">flip</button></span><small id="msg1">keyboard: hold A</small></div>
+  <div class="who"><span><button id="connect2" class="p2">Connect breather 2</button> <button id="flip2" title="Swap inhale and exhale for breather 2">flip</button></span><small id="msg2">keyboard: hold L</small></div>
+  <button id="recal" title="Restart warm-up and calibration on both boards">Recalibrate boards</button>
+  <span class="sep"></span>
+  <button id="baseline" class="go">Start baseline</button>
+  <button id="skip">Skip to play</button>
+  <button id="reset">Restart game</button>
+  <span class="sep"></span>
+  <label>sync needed <input id="thr" type="range" min="0.5" max="0.95" step="0.01" value="0.72"><span id="thrV">0.72</span></label>
+  <label>sec / level <input id="secs" type="range" min="10" max="90" step="5" value="25"><span id="secsV">25</span></label>
+  <label>fade when apart <input id="decay" type="range" min="0" max="0.05" step="0.005" value="0.01"><span id="decayV">0.01</span></label>
+  <span class="sep"></span>
+  <button id="full">Fullscreen</button>
+  <button id="log">Download log</button>
+</div>
+<div id="hint">Without belts: hold <b>A</b> (breather 1) and <b>L</b> (breather 2) to inhale, release to exhale ·
+  <b>1</b>/<b>2</b> toggle a practice breather · <b>↑</b>/<b>↓</b> change breather 2's pace · <b>H</b> hides the controls</div>
+
+<script src="sync.js"></script>
+<script src="mandala.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const S = window.BreathSync, M = window.Mandala;
+const now = () => performance.now() / 1000;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+
+// ---------- settings ----------
+const cfg = {
+  threshold: 0.72,     // smoothed sync needed before the mandala fills
+  levelSec: 25,        // seconds of sync to finish level 1; each level adds levelStep
+  levelStep: 8,
+  decay: 0.01,         // progress lost per second while out of sync
+  baselineSec: 30,     // how long the "breathe naturally" baseline runs
+  celebrateSec: 4,
+};
+const bind = (id, key, fmt = v => v) => {
+  $(id).oninput = e => { cfg[key] = +e.target.value; $(id + 'V').textContent = fmt(cfg[key]); };
+};
+bind('thr', 'threshold'); bind('secs', 'levelSec'); bind('decay', 'decay');
+
+// ---------- players ----------
+const players = [1, 2].map(n => ({
+  n,
+  b: S.createBreather(),
+  port: null, writer: null,
+  msg: n === 1 ? 'keyboard: hold A' : 'keyboard: hold L',
+  signal: null, signalAt: -Infinity,   // optional continuous value from the sketch
+  motion: false,
+  auto: null,                           // practice breather
+  flip: false,                          // board reads inhale/exhale backwards
+  color: n === 1 ? '#ff9a6b' : '#6bc8ff',
+}));
+const sync = S.createSync();
+
+// ---------- log ----------
+const log = [];
+const t0 = now();
+function record(type, player, value) {
+  log.push([(now() - t0).toFixed(2), type, player ?? '', value ?? '']);
+}
+
+function breathEvent(p, state, source) {
+  const t = now();
+  S.breatherEvent(p.b, state, t);
+  p.motion = false;
+  record(state, p.n, source);
+}
+
+function setMsg(p, text) {
+  p.msg = text;
+  $('msg' + p.n).textContent = text;
+}
+
+// ---------- Arduino over USB (Web Serial), one board per person ----------
+function onLine(p, line) {
+  // A board can also speak for a specific person with a "1:" or "2:" prefix
+  // (for one board reading two belts later on).
+  const m = /^([12]):\s*(.*)$/.exec(line);
+  if (m) { p = players[+m[1] - 1]; line = m[2]; }
+  if (line === 'INHALE' || line === 'EXHALE') {
+    if (p.flip) line = line === 'INHALE' ? 'EXHALE' : 'INHALE';
+    breathEvent(p, line, 'board');
+  }
+  else if (line[0] === '~') { const v = parseFloat(line.slice(1)); if (isFinite(v)) { p.signal = v; p.signalAt = now(); } }
+  else if (line === 'MOTION') { p.motion = true; record('MOTION', p.n); }
+  else if (line === 'STILL') { p.motion = false; }
+  else if (line) { setMsg(p, line); record('board', p.n, line.replace(/,/g, ' ')); }
+}
+
+async function sendR(p) {
+  if (!p.port || !p.port.writable) return;
+  const w = p.port.writable.getWriter();
+  try { await w.write(new TextEncoder().encode('R')); } finally { w.releaseLock(); }
+}
+
+async function connect(p) {
+  const btn = $('connect' + p.n);
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    p.port = port;
+    btn.disabled = true;
+    btn.textContent = 'Breather ' + p.n + ' connected';
+    setMsg(p, 'Connected, calibrating… keep still');
+    p.b = S.createBreather();
+    await sendR(p);                                  // restart warm-up + calibration, like breath_scroll
+    const dec = new TextDecoderStream();
+    port.readable.pipeTo(dec.writable).catch(() => {});
+    const reader = dec.readable.getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        onLine(p, buf.slice(0, i).trim());
+        buf = buf.slice(i + 1);
+      }
+    }
+  } catch (e) {
+    setMsg(p, 'Error: ' + e.message);
+  } finally {
+    p.port = null;
+    btn.disabled = false;
+    btn.textContent = 'Connect breather ' + p.n;
+    if (p.msg.startsWith('Connected') || p.msg.startsWith('Running')) setMsg(p, 'Disconnected');
+  }
+}
+
+if ('serial' in navigator) {
+  $('connect1').onclick = () => connect(players[0]);
+  $('connect2').onclick = () => connect(players[1]);
+} else {
+  $('connect1').disabled = $('connect2').disabled = true;
+  setMsg(players[0], 'Open in Chrome for USB · keyboard: A');
+  setMsg(players[1], 'Open in Chrome for USB · keyboard: L');
+}
+players.forEach(p => {
+  $('flip' + p.n).onclick = () => {
+    p.flip = !p.flip;
+    $('flip' + p.n).textContent = p.flip ? 'flipped' : 'flip';
+    p.b = S.createBreather();
+    record('flip', p.n, p.flip);
+  };
+});
+$('recal').onclick = () => players.forEach(p => { p.b = S.createBreather(); sendR(p); if (p.port) setMsg(p, 'Recalibrating… keep still'); });
+
+// ---------- keyboard and practice breathers ----------
+const KEYS = { KeyA: 0, KeyL: 1 };
+addEventListener('keydown', e => {
+  if (e.code in KEYS) { e.preventDefault(); if (!e.repeat) breathEvent(players[KEYS[e.code]], 'INHALE', 'key'); }
+  else if (e.code === 'Digit1' || e.code === 'Digit2') toggleAuto(players[+e.key - 1]);
+  else if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+    const a = players[1].auto; if (a) { a.pace = clamp(a.pace * (e.code === 'ArrowUp' ? 0.9 : 1.1), 0.4, 2.5); }
+  }
+  else if (e.code === 'KeyH') { $('bar').classList.toggle('hidden'); $('hint').classList.toggle('hidden'); }
+  else if (e.code === 'KeyF') toggleFull();
+});
+addEventListener('keyup', e => {
+  if (e.code in KEYS) { e.preventDefault(); breathEvent(players[KEYS[e.code]], 'EXHALE', 'key'); }
+});
+
+function toggleAuto(p) {
+  if (p.auto) { p.auto = null; setMsg(p, p.n === 1 ? 'keyboard: hold A' : 'keyboard: hold L'); return; }
+  p.auto = { pace: 1, inhale: 3.2, exhale: 4.2, next: now(), state: 'EXHALE' };
+  setMsg(p, 'practice breather on (press ' + p.n + ' to stop)');
+}
+function runAuto(p, t) {
+  const a = p.auto; if (!a || t < a.next) return;
+  a.state = a.state === 'INHALE' ? 'EXHALE' : 'INHALE';
+  const base = a.state === 'INHALE' ? a.inhale : a.exhale;
+  a.next = t + base * a.pace * (0.92 + Math.random() * 0.16);
+  // Breather 2's practice partner acts like a person trying to sync: it leans
+  // halfway toward when breather 1 should finish this same phase. Changing its
+  // pace with the arrows pulls against that, so you can watch sync fall apart.
+  const o = players[0].b;
+  if (p.n === 2 && S.breatherActive(o, t)) {
+    const len = st => st === 'INHALE' ? o.inhaleSec : o.exhaleSec;
+    const end = o.state === a.state ? o.since + len(a.state) : o.since + len(o.state) + len(a.state);
+    if (end > t) a.next = (a.next + end) / 2;
+  }
+  breathEvent(p, a.state, 'practice');
+}
+
+// ---------- game ----------
+const game = { mode: 'setup', level: 1, m: M.buildLevel(1), progress: 0, phaseStart: now(),
+               inSync: 0, played: 0, spin: 0 };
+
+function setMode(mode) {
+  game.mode = mode; game.phaseStart = now(); record('mode', '', mode);
+  $('baseline').disabled = mode === 'baseline';
+}
+function startLevel(level) {
+  game.level = level; game.m = M.buildLevel(level); game.progress = 0;
+  setMode('play'); record('level', '', level);
+}
+$('baseline').onclick = () => {
+  players.forEach(p => { const fresh = S.createBreather(); fresh.state = p.b.state; fresh.since = p.b.since; fresh.lastEvent = p.b.lastEvent; p.b = fresh; });
+  setMode('baseline');
+};
+$('skip').onclick = () => startLevel(game.level);
+$('reset').onclick = () => { game.inSync = 0; game.played = 0; startLevel(1); };
+
+function levelSeconds(L) { return cfg.levelSec + cfg.levelStep * (L - 1); }
+function levelThreshold(L) { return Math.min(0.95, cfg.threshold + Math.min(0.08, 0.01 * (L - 1))); }
+
+// ---------- drawing ----------
+const cv = $('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = devicePixelRatio || 1; W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+function openness(p, t) {                      // 0 = empty lungs, 1 = full
+  const a = S.breatherAngle(p.b, t);
+  return a == null ? 0 : (1 - Math.cos(a)) / 2;
+}
+
+function drawPlayer(p, x, y, r, t) {
+  const active = S.breatherActive(p.b, t);
+  const a = S.breatherAngle(p.b, t);
+  const open = openness(p, t);
+  ctx.save();
+  ctx.translate(x, y);
+  // breath body
+  ctx.beginPath(); ctx.arc(0, 0, r * (0.35 + 0.55 * open), 0, Math.PI * 2);
+  ctx.fillStyle = p.color + (active ? '33' : '14'); ctx.fill();
+  // cycle track
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.strokeStyle = p.color + '55'; ctx.lineWidth = 2; ctx.stroke();
+  // inhale half brighter
+  ctx.beginPath(); ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2);
+  ctx.strokeStyle = p.color + '99'; ctx.lineWidth = 3; ctx.stroke();
+  if (a != null) {
+    const ang = a - Math.PI / 2;
+    ctx.beginPath(); ctx.arc(Math.cos(ang) * r, Math.sin(ang) * r, 7, 0, Math.PI * 2);
+    ctx.fillStyle = p.color; ctx.fill();
+  }
+  ctx.fillStyle = p.color; ctx.textAlign = 'center';
+  ctx.font = '600 15px system-ui'; ctx.fillText('Breather ' + p.n, 0, r + 26);
+  ctx.font = '13px system-ui'; ctx.fillStyle = '#c9c6c0';
+  const label = p.motion ? 'hold still…' : !active ? (p.b.state === 'NONE' ? 'waiting for breath' : 'breathe…') : p.b.state.toLowerCase();
+  ctx.fillText(label, 0, r + 46);
+  ctx.fillStyle = '#8b8f98'; ctx.font = '11px system-ui';
+  ctx.fillText(`in ${p.b.inhaleSec.toFixed(1)}s · out ${p.b.exhaleSec.toFixed(1)}s · ${p.b.breaths} breaths`, 0, r + 64);
+  ctx.restore();
+}
+
+function drawSyncMeter(x, y, w, value, thr) {
+  ctx.save();
+  ctx.fillStyle = '#1c2029'; ctx.fillRect(x - w / 2, y, w, 8);
+  const grad = ctx.createLinearGradient(x - w / 2, 0, x + w / 2, 0);
+  grad.addColorStop(0, '#ff9a6b'); grad.addColorStop(1, '#6bc8ff');
+  ctx.fillStyle = grad; ctx.fillRect(x - w / 2, y, w * value, 8);
+  ctx.fillStyle = '#f2d27a'; ctx.fillRect(x - w / 2 + w * thr - 1, y - 4, 2, 16);
+  ctx.fillStyle = '#8b8f98'; ctx.font = '12px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText(value >= thr ? 'in sync' : 'find each other’s breath', x, y + 26);
+  ctx.restore();
+}
+
+function centerText(lines, y) {
+  ctx.save(); ctx.textAlign = 'center';
+  lines.forEach(([txt, font, color], i) => { ctx.font = font; ctx.fillStyle = color; ctx.fillText(txt, W / 2, y + i * 30); });
+  ctx.restore();
+}
+
+// ---------- loop ----------
+let last = now(), lastLog = 0;
+function tick() {
+  const t = now(), dt = Math.min(0.1, t - last); last = t;
+  players.forEach(p => runAuto(p, t));
+  const sv = S.syncStep(sync, players[0].b, players[1].b, t);
+  const L = game.level, thr = levelThreshold(L);
+  const synced = sv >= thr;
+
+  if (game.mode === 'baseline' && t - game.phaseStart >= cfg.baselineSec) {
+    players.forEach(p => S.breatherAdoptBaseline(p.b));
+    record('baseline', '', players.map(p => `p${p.n} in ${p.b.inhaleSec.toFixed(2)} out ${p.b.exhaleSec.toFixed(2)}`).join(' / '));
+    startLevel(game.level);
+  } else if (game.mode === 'play') {
+    game.played += dt;
+    if (synced) { game.inSync += dt; game.progress += dt / levelSeconds(L); }
+    else game.progress = Math.max(0, game.progress - cfg.decay * dt);
+    if (game.progress >= 1) { game.progress = 1; setMode('celebrate'); record('complete', '', L); }
+  } else if (game.mode === 'celebrate' && t - game.phaseStart >= cfg.celebrateSec) {
+    startLevel(L + 1);
+  }
+
+  if (t - lastLog >= 1) {
+    lastLog = t;
+    record('tick', '', `sync ${sv.toFixed(3)} level ${L} progress ${game.progress.toFixed(3)} mode ${game.mode}`);
+  }
+
+  // draw
+  ctx.fillStyle = '#0b0d12'; ctx.fillRect(0, 0, W, H);
+  const R = Math.min(W * 0.30, H * 0.36);
+  const cy = H * 0.52;
+  const celebrate = game.mode === 'celebrate';
+  game.spin += dt * (celebrate ? 0.8 : synced && game.mode === 'play' ? 0.05 : 0.01);
+  const breathe = (openness(players[0], t) + openness(players[1], t)) / 2;
+  if (synced || celebrate) {                    // soft halo when in sync
+    const g = ctx.createRadialGradient(W / 2, cy, R * 0.2, W / 2, cy, R * 1.4);
+    g.addColorStop(0, `rgba(242,210,122,${celebrate ? 0.22 : 0.10 * sv})`); g.addColorStop(1, 'rgba(242,210,122,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  M.drawMandala(ctx, game.m, W / 2, cy, R, game.mode === 'setup' || game.mode === 'baseline' ? 0 : game.progress,
+    { glow: celebrate ? 1 : synced ? sv : 0, spin: game.spin, breathe });
+
+  const pr = Math.min(70, W * 0.07);
+  drawPlayer(players[0], Math.max(pr + 30, W / 2 - R - pr - 70), cy - 30, pr, t);
+  drawPlayer(players[1], Math.min(W - pr - 30, W / 2 + R + pr + 70), cy - 30, pr, t);
+
+  const topY = $('bar').classList.contains('hidden') ? 40 : 110;
+  if (game.mode === 'setup') {
+    centerText([['Breath Mandala', '600 28px system-ui', '#ece9e4'],
+                ['Connect both breathers, wait for calibration, then start the baseline.', '14px system-ui', '#8b8f98']], topY);
+  } else if (game.mode === 'baseline') {
+    const left = Math.ceil(cfg.baselineSec - (t - game.phaseStart));
+    centerText([['Baseline: breathe naturally, each at your own pace', '600 22px system-ui', '#ece9e4'],
+                [`${left}s`, '14px system-ui', '#8b8f98']], topY);
+  } else if (celebrate) {
+    centerText([[`Level ${L} complete`, '600 30px system-ui', '#f2d27a'],
+                [`next: ${M.buildLevel(L + 1).total} pieces, ${M.buildLevel(L + 1).folds}-fold`, '14px system-ui', '#8b8f98']], topY);
+  } else {
+    const pct = game.played > 0 ? Math.round(100 * game.inSync / game.played) : 0;
+    centerText([[`Level ${L}  ·  ${Math.floor(game.progress * 100)}%`, '600 24px system-ui', '#ece9e4'],
+                [`${game.m.folds}-fold · ${game.m.total} pieces · in sync ${pct}% of the session`, '13px system-ui', '#8b8f98']], topY);
+  }
+  if (game.mode !== 'setup') drawSyncMeter(W / 2, Math.min(H - 60, cy + R + 30), Math.min(360, W * 0.5), sv, thr);
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---------- fullscreen and log ----------
+function toggleFull() {
+  if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen();
+}
+$('full').onclick = toggleFull;
+$('log').onclick = () => {
+  const csv = 'seconds,type,player,value\n' + log.map(r => r.join(',')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'breath-mandala-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.csv';
+  a.click();
+};
+</script>
+</body>
+</html>

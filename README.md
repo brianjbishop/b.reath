@@ -30,6 +30,7 @@ across different breathing depths and styles.
 
 | Folder | What it is |
 |--------|-----------|
+| [breath-mandala-dec-8/](breath-mandala-dec-8/) | Two-person game: Arduino breath belts (Liyah Coleman's breath capture), breathe in sync to complete mandalas level by level |
 | [breath-choir-sep-28/](breath-choir-sep-28/) | In progress — breath tracks: saved performances replayed as extra performers, named dial presets, recording |
 | [breath-choir-aug-13/](breath-choir-aug-13/) | Performance mechanics — breath-hold detection, three-phase cycle, retracement-based phase changes |
 | [breath-beat-may-1/](breath-beat-may-1/) | Rhythm piece — per-device MIDI channels, Breath Beat tab, gate disabled |
